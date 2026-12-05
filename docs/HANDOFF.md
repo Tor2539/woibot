@@ -23,7 +23,7 @@
 ```
 Browser ──HTTPS──> Caddy (VM 34.21.145.184) ──> Cloud Run woibot (Next.js 15 standalone)
                                                    ├─ Cloud SQL Postgres 16 @ 10.87.0.3 (private, no public IP)
-                                                   ├─ Secret Manager (6 secrets)
+                                                   ├─ Secret Manager (7 secrets — เพิ่ม VNC_TOKEN_SECRET ใน rev. security-fix 2026-12-05)
                                                    ├─ GCS gs://woibot-artifacts-578962358378
                                                    ├─ Cloud Run woibot-embed (BGE-M3, private, 4Gi)
                                                    └─ VPC connector ──> manager :8080 (VM)
@@ -97,7 +97,7 @@ ensureComputer(userId)  ← ถ้า container ไม่รัน = งาน f
 2. Managed cert บน LB เมื่อ GCP แจ้ง ACTIVE (VM ยังเป็น SPOF ของ TLS)
 3. Billing/payment gateway (ผู้ใช้สั่งเลื่อน)
 4. Manager exec latency spikes (15-17s บางครั้ง) — ต้องไล่ฝั่ง manager บน VM
-5. vncPath ส่ง MANAGER_TOKEN กลับให้ผู้ใช้ (จำเป็นต่อ noVNC แต่ token เดียวใช้ร่วมทุก container — ควรทำ per-user token ฝั่ง manager ในอนาคต)
+5. ~~vncPath ส่ง MANAGER_TOKEN กลับให้ผู้ใช้~~ → **แก้แล้วฝั่ง web (2026-12-05)**: vncPath mint per-user signed token (HMAC, อายุ 6 ชม.) แทน — **ค้างฝั่ง manager/proxy**: implement verification ตาม §11 + สร้าง `VNC_TOKEN_SECRET` + rotate MANAGER_TOKEN
 6. ผล benchmark 9.21/10 ควรรันซ้ำหลัง deploy รอบสนามนี้ (คำตอบแชทฉลาดขึ้นจาก history fix)
 
 ### ของใหม่ที่เพิ่มเข้ามา (rev.2)
@@ -123,7 +123,7 @@ cd C:/Users/WINDOWS/AppData/Local/hermes/profiles/woibot-com/workspace/woibot
   --add-cloudsql-instances=woibot:asia-southeast1:woibot-pg \
   --vpc-connector=woibot-vpc --vpc-egress=private-ranges-only \
   --set-env-vars=PGHOST=/cloudsql/woibot:asia-southeast1:woibot-pg,PGUSER=woibot_app,PGDATABASE=woibot,MANAGER_URL=http://10.148.0.2:8080,COMPUTER_PUBLIC_ORIGIN=https://computer.woibot.com,NODE_ENV=production,EMBED_URL=https://woibot-embed-578962358378.asia-southeast1.run.app \
-  --set-secrets=PGPASSWORD=PGPASSWORD:latest,AUTH_SECRET=AUTH_SECRET:latest,CRON_SECRET=CRON_SECRET:latest,TOGETHER_API_KEY=TOGETHER_API_KEY:latest,PARALLEL_API_KEY=PARALLEL_API_KEY:latest,MANAGER_TOKEN=MANAGER_TOKEN:latest \
+  --set-secrets=PGPASSWORD=PGPASSWORD:latest,AUTH_SECRET=AUTH_SECRET:latest,CRON_SECRET=CRON_SECRET:latest,TOGETHER_API_KEY=TOGETHER_API_KEY:latest,PARALLEL_API_KEY=PARALLEL_API_KEY:latest,MANAGER_TOKEN=MANAGER_TOKEN:latest,VNC_TOKEN_SECRET=VNC_TOKEN_SECRET:latest \
   --memory=1Gi --cpu=1 --min-instances=0 --max-instances=10 --timeout=300 --project=woibot
 
 # computer image (ต้อง reset VM หลังเปลี่ยน)
@@ -171,3 +171,50 @@ harness/docker/                     computer image (Dockerfile, supervisord, ent
 
 - Email: `takin@woibot.com` · Password: `Woibot-Strong-Pass-2026` (ใช้ใน QC; เปลี่ยนได้ถ้าต้องการ)
 - Computer container ของบัญชีนี้: `woibot-u-d8f26fe02a5d` (port 6339, CDP 7339)
+
+## 11. Computer manager auth — per-user VNC tokens (security fix 2026-12-05)
+
+**ปัญหาเดิม:** `vncPath` ใส่ `MANAGER_TOKEN` — master token ตัวเดียวที่คุมทุก container — ส่งถึง browser ของทุก user ที่ login ผ่าน `GET /api/computer` ใครสมัครบัญชีฟรีก็เอา token ไปสั่ง `/users/<id>/exec|file|pause|resume|destroy` ของลูกค้าอื่นได้ (ข้าม tenant)
+
+**ฝั่ง web (แก้แล้วใน repo นี้):** `lib/computer.ts#mintVncToken` mint ticket เฉพาะ user อายุสั้นแทน master token:
+
+- Format: `v1.<userId>.<expiryUnixSeconds>.<sig>` โดย `sig = base64url(HMAC-SHA256(key=VNC_TOKEN_SECRET, msg="v1.<userId>.<expiryUnixSeconds>"))`
+- `VNC_TOKEN_SECRET` = secret ใหม่ใน Secret Manager (≥32 chars) แชร์เฉพาะ web ↔ manager — **ห้ามใช้ AUTH_SECRET หรือ MANAGER_TOKEN แทน** (ถ้า manager VM โดนยึด ผู้โจมตีได้แค่ mint VNC ticket ไม่ใช่ session cookie / master credential)
+- TTL default 6 ชม. ปรับได้ด้วย `VNC_TOKEN_TTL_SECONDS` (min 300) — หน้า Computer/Teammate ได้ token ใหม่ทุกครั้งที่โหลดหรือกด ensure/resume
+- production ที่ขาด `VNC_TOKEN_SECRET` → fail-closed: computer status รายงาน error ชัดเจน ไม่เงียบและไม่ fake success
+- `MANAGER_TOKEN` ยังจำเป็น แต่อยู่ฝั่ง server เท่านั้น (header `x-woibot-token` ใน `lib/computer.ts`) ห้ามปรากฏใน response ใด ๆ ที่ไปถึง browser
+
+**ฝั่ง manager/proxy (ต้องทำบน VM woibot-computer-01 — manager service ไม่อยู่ใน repo นี้):**
+
+1. Public routes `/users/<uid>/vnc/*` (vnc.html + websockify upgrade) ต้อง verify query `token`:
+   - `token.split(".")` ต้องได้ 4 ส่วนพอดี และ `parts[0] === "v1"` (userId ของ woibot ไม่มี `.` — reject ทุกกรณีที่ parse ไม่ครบ)
+   - recompute `base64url(HMAC-SHA256(key=VNC_TOKEN_SECRET, msg="v1."+uid+"."+exp))` แล้วเทียบกับ `sig` แบบ constant-time (`crypto.timingSafeEqual`)
+   - `uid` ใน token ต้องเท่ากับ `<uid>` ใน URL path เป๊ะ ๆ (ไม่ใช่ prefix/substring)
+   - `exp` ต้องเป็นตัวเลข unix seconds และ `> now` เท่านั้น
+   - ผิดข้อใดข้อหนึ่ง → 401/403 ทันที ไม่มี fallback ไม่มี default-allow
+2. **`MANAGER_TOKEN` ต้องใช้ไม่ได้บน public routes อีกต่อไป** — accept เฉพาะ control-plane routes (`/ensure /status /exec /file /pause /resume /destroy /logs`) ผ่าน header `x-woibot-token` และควร bind เฉพาะ private VPC (`10.148.0.2:8080`); Caddy `computer.woibot.com` ควร forward เฉพาะ `/users/*/vnc/*` เท่านั้น ห้าม expose exec/file/destroy ผ่าน public origin
+
+Reference implementation (Node, dependency-free) สำหรับฝั่ง manager — ใช้ verify ได้ทันที:
+
+```js
+const crypto = require("crypto");
+function verifyVncToken(token, pathUserId, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return false;
+  const [, uid, exp, sig] = parts;
+  if (uid !== pathUserId) return false;
+  if (!/^\d{9,13}$/.test(exp) || Number(exp) <= nowSec) return false;
+  const expect = crypto.createHmac("sha256", secret).update(`v1.${uid}.${exp}`).digest();
+  let got;
+  try { got = Buffer.from(sig, "base64url"); } catch { return false; }
+  return got.length === expect.length && crypto.timingSafeEqual(got, expect);
+}
+```
+
+**ขั้นตอน deploy รอบนี้ (ลำดับสำคัญ):**
+
+1. สร้าง `VNC_TOKEN_SECRET` ใน Secret Manager (random ≥32 chars) แล้วติดตั้งให้ manager บน VM (env ของ service) — ระหว่างนี้ manager ยัง accept token เก่าได้ชั่วคราวเพื่อไม่ทำลาย session ที่เปิดอยู่
+2. เพิ่ม verification ตามข้อ 1 ใน manager/proxy, reject MANAGER_TOKEN บน public routes ตามข้อ 2
+3. Deploy web ด้วยคำสั่ง §7 (มี `VNC_TOKEN_SECRET` ใน `--set-secrets` แล้ว)
+4. **Rotate `MANAGER_TOKEN` ทันทีหลัง deploy** — ค่าเดิมเคยรั่วถึง browser ของทุก user แล้ว: สร้างค่าใหม่ใน Secret Manager → update ทั้ง web และ manager → revoke ค่าเดิม
+5. ยืนยัน fix: `GET /api/computer` ต้องไม่มีค่า MANAGER_TOKEN ใน response; token ของ user A ต้องถูก reject บน `/users/<B>/vnc` และใช้แทนกันกับ `/users/<A>/exec` ไม่ได้

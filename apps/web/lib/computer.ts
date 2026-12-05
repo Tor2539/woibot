@@ -4,8 +4,43 @@
  * container per user). Falls back to a clearly-labelled local simulation when
  * the manager is not configured, so local development still works.
  */
+import { createHmac } from "crypto";
+
 const MANAGER_URL = process.env.MANAGER_URL || "";
+/* Master credential for manager control-plane routes. Server-side only: it is
+   sent exclusively as the x-woibot-token header from this server to the manager
+   and must never appear in anything returned to a browser. */
 const MANAGER_TOKEN = process.env.MANAGER_TOKEN || "";
+
+/* The browser-facing VNC URL carries a short-lived, per-user signed ticket
+   instead of MANAGER_TOKEN: `v1.<userId>.<expiryUnixSeconds>.<base64url
+   HMAC-SHA256(secret, "v1.<userId>.<expiry>")>`. The manager/proxy verifies it
+   exactly as specced in docs/HANDOFF.md §8: userId must equal the /users/<id>/
+   path segment, the expiry must not have passed, constant-time signature
+   compare, and MANAGER_TOKEN is rejected on public routes. */
+const VNC_TOKEN_TTL_SECONDS = Math.max(300, Number(process.env.VNC_TOKEN_TTL_SECONDS) || 6 * 60 * 60);
+
+function vncSecret(): string {
+  const value = process.env.VNC_TOKEN_SECRET;
+  if (value && value.length >= 32) return value;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("VNC_TOKEN_SECRET is not configured (need >= 32 chars)");
+  }
+  return "woibot-dev-vnc-secret-do-not-use-in-production-0001";
+}
+
+export function mintVncToken(userId: string, nowSec = Math.floor(Date.now() / 1000)): string {
+  const expiry = nowSec + VNC_TOKEN_TTL_SECONDS;
+  const payload = `v1.${userId}.${expiry}`;
+  const sig = createHmac("sha256", vncSecret()).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function vncPathFor(userId: string): string {
+  return `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(
+    `/users/${userId}/vnc/websockify`,
+  )}&token=${encodeURIComponent(mintVncToken(userId))}`;
+}
 
 export type ComputerStatus = {
   configured: boolean;
@@ -75,15 +110,19 @@ export async function ensureComputer(userId: string): Promise<ComputerStatus> {
   if (!out?.ok) {
     return { configured: true, status: "error", detail: out?.error || "ensure_failed" };
   }
+  let vncPath: string;
+  try {
+    vncPath = vncPathFor(userId);
+  } catch (e) {
+    return { configured: true, status: "error", detail: e instanceof Error ? e.message : "vnc_token_unavailable" };
+  }
   return {
     configured: true,
     status: "running",
     name: out.name,
     port: out.port,
     cdpPort: out.cdpPort,
-    vncPath: `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(
-        `/users/${userId}/vnc/websockify`,
-      )}&token=${encodeURIComponent(MANAGER_TOKEN)}`,
+    vncPath,
   };
 }
 
@@ -93,15 +132,19 @@ export async function computerStatus(userId: string): Promise<ComputerStatus> {
   }
   const out = await call(`/users/${encodeURIComponent(userId)}/status`);
   if (!out?.ok) return { configured: true, status: "error", detail: out?.error };
+  let vncPath: string;
+  try {
+    vncPath = vncPathFor(userId);
+  } catch (e) {
+    return { configured: true, status: "error", detail: e instanceof Error ? e.message : "vnc_token_unavailable" };
+  }
   return {
     configured: true,
     status: out.status === "running" ? "running" : out.status === "absent" ? "absent" : "paused",
     name: out.name,
     port: out.port,
     cdpPort: (out.port || 0) + 1000,
-    vncPath: `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(
-        `/users/${userId}/vnc/websockify`,
-      )}&token=${encodeURIComponent(MANAGER_TOKEN)}`,
+    vncPath,
   };
 }
 
