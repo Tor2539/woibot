@@ -31,16 +31,19 @@ function errorBody(message: string, type = "invalid_request_error") {
   return { error: { message, type } };
 }
 
-/** Approximate size of the prompt, counting message text and tool-call payloads. */
-function promptChars(messages: any[]): number {
+/** Approximate size of the prompt: message text, tool-call payloads, and tool
+ *  schemas (the provider bills schema tokens too). */
+function promptChars(body: any): number {
   let n = 0;
-  for (const m of messages) {
+  for (const m of Array.isArray(body?.messages) ? body.messages : []) {
     if (typeof m?.content === "string") n += m.content.length;
     else if (Array.isArray(m?.content)) {
       for (const part of m.content) if (typeof part?.text === "string") n += part.text.length;
     }
     if (Array.isArray(m?.tool_calls)) n += JSON.stringify(m.tool_calls).length;
   }
+  if (Array.isArray(body?.tools)) n += JSON.stringify(body.tools).length;
+  if (Array.isArray(body?.functions)) n += JSON.stringify(body.functions).length;
   return n;
 }
 
@@ -82,7 +85,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(errorBody(`Model not allowed through this proxy: ${String(body.model)}`), { status: 403 });
   }
 
-  const estPromptTokens = estimateTokens(promptChars(body.messages));
+  const estPromptTokens = estimateTokens(promptChars(body));
   const requestedMax = Number(body.max_tokens ?? body.max_completion_tokens ?? 0);
   const maxTokens = Math.min(requestedMax > 0 ? requestedMax : CODER_MAX_COMPLETION_TOKENS, CODER_MAX_COMPLETION_TOKENS);
   const stream = Boolean(body.stream);
