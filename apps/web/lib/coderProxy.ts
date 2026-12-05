@@ -14,7 +14,7 @@
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db";
 import { authSecret } from "./session";
-import { recordUsage, incrementWorkUsed, WORK_RATES } from "./billing";
+import { recordUsage, WORK_RATES } from "./billing";
 
 /** Token lifetime: the in-container agent loop is capped at 12 minutes, plus margin. */
 const TOKEN_TTL_SECONDS = Math.max(600, Number(process.env.CODER_TOKEN_TTL_SECONDS || 1500));
@@ -111,16 +111,11 @@ export async function recordCoderUsage(
     meta: { source: "coder-llm-proxy", model: usage.model, estimated: usage.estimated },
   };
   try {
-    await recordUsage(userId, data);
+    // refundOnInsertError: false — the completion is already delivered, so a
+    // metering insert failure must keep the debit (err toward charging).
+    // No retry: a retry after a suppressed refund failure could double-debit.
+    await recordUsage(userId, data, { refundOnInsertError: false });
   } catch {
-    // The completion was already delivered — metering must not silently drop
-    // it (recordUsage's insert-failure compensation refunds the quota debit,
-    // which fits the retryable /api/usage flow but not delivered work).
-    // Retry once; if that also fails, keep the debit (err toward charging).
-    try {
-      await recordUsage(userId, data);
-    } catch {
-      await incrementWorkUsed(userId, data.cost).catch(() => {});
-    }
+    // metering is best-effort; delivery must not break
   }
 }

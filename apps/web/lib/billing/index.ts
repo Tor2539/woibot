@@ -143,7 +143,7 @@ export async function recordUsage(userId: string, data: {
   storageMb?: number;
   cost: number;
   meta?: Record<string, unknown>;
-}) {
+}, opts?: { refundOnInsertError?: boolean }) {
   if (data.cost < 0) throw new Error("cost must be >= 0");
   if (data.tokens !== undefined && data.tokens < 0) throw new Error("tokens must be >= 0");
 
@@ -175,9 +175,12 @@ export async function recordUsage(userId: string, data: {
       },
     });
   } catch (e) {
-    // The quota debit already committed — roll it back so a retry of this
-    // failed request is not charged twice.
-    if (data.product === "work") await incrementWorkUsed(userId, -data.cost).catch(() => {});
+    // The quota debit already committed. Refund it when the caller's flow is
+    // retryable (a retried POST would otherwise double-charge); keep it when
+    // the work was already delivered (coding proxy) — err toward charging.
+    if (data.product === "work" && opts?.refundOnInsertError !== false) {
+      await incrementWorkUsed(userId, -data.cost).catch(() => {});
+    }
     throw e;
   }
 
