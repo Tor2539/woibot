@@ -14,10 +14,12 @@ const MANAGER_TOKEN = process.env.MANAGER_TOKEN || "";
 
 /* The browser-facing VNC URL carries a short-lived, per-user signed ticket
    instead of MANAGER_TOKEN: `v1.<userId>.<expiryUnixSeconds>.<base64url
-   HMAC-SHA256(secret, "v1.<userId>.<expiry>")>`. The manager/proxy verifies it
-   exactly as specced in docs/HANDOFF.md §8: userId must equal the /users/<id>/
-   path segment, the expiry must not have passed, constant-time signature
-   compare, and MANAGER_TOKEN is rejected on public routes. */
+   HMAC-SHA256(secret, "v1.<userId>.<expiry>")>`. The ticket travels INSIDE the
+   noVNC `path` parameter (.../websockify?token=...) because noVNC builds the
+   WebSocket URL by concatenating `path` verbatim and does not forward extra
+   vnc.html query params — so the ticket arrives on the upgrade request, which
+   is the only public route the manager/proxy enforces it on (spec:
+   docs/HANDOFF.md §11). MANAGER_TOKEN is rejected on all public routes. */
 const VNC_TOKEN_TTL_SECONDS = Math.max(300, Number(process.env.VNC_TOKEN_TTL_SECONDS) || 6 * 60 * 60);
 
 function vncSecret(): string {
@@ -37,9 +39,8 @@ export function mintVncToken(userId: string, nowSec = Math.floor(Date.now() / 10
 }
 
 function vncPathFor(userId: string): string {
-  return `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(
-    `/users/${userId}/vnc/websockify`,
-  )}&token=${encodeURIComponent(mintVncToken(userId))}`;
+  const wsPath = `/users/${userId}/vnc/websockify?token=${encodeURIComponent(mintVncToken(userId))}`;
+  return `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(wsPath)}`;
 }
 
 export type ComputerStatus = {

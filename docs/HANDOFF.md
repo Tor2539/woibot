@@ -179,6 +179,7 @@ harness/docker/                     computer image (Dockerfile, supervisord, ent
 **ฝั่ง web (แก้แล้วใน repo นี้):** `lib/computer.ts#mintVncToken` mint ticket เฉพาะ user อายุสั้นแทน master token:
 
 - Format: `v1.<userId>.<expiryUnixSeconds>.<sig>` โดย `sig = base64url(HMAC-SHA256(key=VNC_TOKEN_SECRET, msg="v1.<userId>.<expiryUnixSeconds>"))`
+- **ตำแหน่ง ticket: อยู่ใน query ของ websockify path** — vncPath = `/users/<uid>/vnc/vnc.html?...&path=/users/<uid>/vnc/websockify?token=<ticket>` (path ถูก encode อีกชั้นใน URL หน้า) เพราะ noVNC (1.3.0 ใน image, Debian bookworm) ต่อ WebSocket URL ด้วย `url += '/' + path` แบบดิบ และ **ไม่** forward query params อื่นของ vnc.html — ใส่ token นอก path จะไม่ไปถึง upgrade request เลย
 - `VNC_TOKEN_SECRET` = secret ใหม่ใน Secret Manager (≥32 chars) แชร์เฉพาะ web ↔ manager — **ห้ามใช้ AUTH_SECRET หรือ MANAGER_TOKEN แทน** (ถ้า manager VM โดนยึด ผู้โจมตีได้แค่ mint VNC ticket ไม่ใช่ session cookie / master credential)
 - TTL default 6 ชม. ปรับได้ด้วย `VNC_TOKEN_TTL_SECONDS` (min 300) — หน้า Computer/Teammate ได้ token ใหม่ทุกครั้งที่โหลดหรือกด ensure/resume
 - production ที่ขาด `VNC_TOKEN_SECRET` → fail-closed: computer status รายงาน error ชัดเจน ไม่เงียบและไม่ fake success
@@ -186,7 +187,7 @@ harness/docker/                     computer image (Dockerfile, supervisord, ent
 
 **ฝั่ง manager/proxy (ต้องทำบน VM woibot-computer-01 — manager service ไม่อยู่ใน repo นี้):**
 
-1. Public routes `/users/<uid>/vnc/*` (vnc.html + websockify upgrade) ต้อง verify query `token`:
+1. **Enforce เฉพาะ websockify upgrade เท่านั้น**: request `GET /users/<uid>/vnc/websockify?token=<ticket>` (WebSocket upgrade) ต้อง verify query `token` — ห้าม require ticket บน vnc.html หรือ static assets (noVNC โหลด scripts/css ด้วย relative URL ที่ไม่มี ticket; require ทุกไฟล์ = client พัง และ websocket คือ security boundary แท้จริง ไฟล์ static ไม่มีข้อมูลผู้ใช้)
    - `token.split(".")` ต้องได้ 4 ส่วนพอดี และ `parts[0] === "v1"` (userId ของ woibot ไม่มี `.` — reject ทุกกรณีที่ parse ไม่ครบ)
    - recompute `base64url(HMAC-SHA256(key=VNC_TOKEN_SECRET, msg="v1."+uid+"."+exp))` แล้วเทียบกับ `sig` แบบ constant-time (`crypto.timingSafeEqual`)
    - `uid` ใน token ต้องเท่ากับ `<uid>` ใน URL path เป๊ะ ๆ (ไม่ใช่ prefix/substring)
