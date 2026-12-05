@@ -1,4 +1,5 @@
 import { prisma } from "./db";
+import { currentMonthKey } from "./billing";
 
 /**
  * Every account starts with a real, working workspace:
@@ -59,7 +60,7 @@ export async function ensureStarterWorkspace(userId: string, displayName?: strin
     data: { userId, key: "privacy_guardrail", value: "ห้ามบันทึก API Key หรือรหัสผ่านลง Memory — เก็บใน Vault เท่านั้น", scope: "personal", source: "system", canDelete: false },
   });
 
-  await prisma.workQuota.create({ data: { userId, monthlyCap: 50, perTaskCap: 5, monthlyUsed: 0 } });
+  await prisma.workQuota.create({ data: { userId, monthlyCap: 50, perTaskCap: 5, monthlyUsed: 0, periodKey: currentMonthKey() } });
   await prisma.subscription.create({
     data: {
       userId,

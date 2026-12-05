@@ -55,6 +55,43 @@ export function estimateTask(kind: WorkKind, opts?: { pages?: number; seconds?: 
 
 // --- Quota checks (cost isolation) ---
 
+/** Calendar month the Work quota counts against, UTC (e.g. "2026-12").
+ *  Semantics: quota resets on the 1st of each calendar month. Billing/
+ *  subscriptions are deferred, so there is no subscription period to align
+ *  to yet — revisit alignment when real billing lands. */
+export function currentMonthKey(now = new Date()): string {
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/** Lazy monthly reset: first use in a new calendar month zeroes monthlyUsed
+ *  and stamps the active period key on the row. The reset write is guarded by
+ *  the OLD period key, so a concurrent metering write already posted for the
+ *  new month is never overwritten. Rows with no period key (pre-reset legacy
+ *  rows) are migrated by reconstructing THIS month's spending from the usage
+ *  ledger rather than being zeroed, so current-month usage is never erased. */
+async function ensureCurrentMonth(quota: any): Promise<any> {
+  const key = currentMonthKey();
+  if (quota?.periodKey === key) return quota;
+  if (typeof quota?.periodKey === "string" && quota.periodKey.length > 0) {
+    await prisma.workQuota.updateMany({
+      where: { id: quota.id, periodKey: quota.periodKey },
+      data: { monthlyUsed: 0, periodKey: key },
+    });
+  } else {
+    const now = new Date();
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const events = await prisma.usageEvent.findMany({
+      where: { userId: quota.userId, product: "work", createdAt: { gte: monthStart } },
+    });
+    const used = Math.round(events.reduce((s: number, e: any) => s + (Number(e.cost) || 0), 0) * 100) / 100;
+    await prisma.workQuota.update({
+      where: { id: quota.id },
+      data: { monthlyUsed: used, periodKey: key },
+    });
+  }
+  return prisma.workQuota.findUnique({ where: { id: quota.id } });
+}
+
 /**
  * Increment monthlyUsed safely. The Postgres delegate does not implement
  * Prisma-style `{ increment }` operators (it jsonb-merges them literally,
@@ -63,8 +100,9 @@ export function estimateTask(kind: WorkKind, opts?: { pages?: number; seconds?: 
  * non-numeric value back to 0 so the row self-heals on the next event.
  */
 export async function incrementWorkUsed(userId: string, cost: number): Promise<{ monthlyUsed: number; monthlyCap: number } | null> {
-  const quota = await prisma.workQuota.findUnique({ where: { userId } });
-  if (!quota) return null;
+  const raw = await prisma.workQuota.findUnique({ where: { userId } });
+  if (!raw) return null;
+  const quota = await ensureCurrentMonth(raw);
   const current = Number(quota.monthlyUsed);
   const safeCurrent = Number.isFinite(current) ? current : 0;
   const nextUsed = Math.round((safeCurrent + cost) * 100) / 100;
@@ -76,8 +114,9 @@ export async function incrementWorkUsed(userId: string, cost: number): Promise<{
 }
 
 export async function canAffordWork(userId: string, estimatedCost: number): Promise<{ ok: boolean; reason?: string; quota?: { monthlyCap: number; monthlyUsed: number; perTaskCap: number } }> {
-  const quota = await prisma.workQuota.findUnique({ where: { userId } });
-  if (!quota) return { ok: true, quota: { monthlyCap: 50, monthlyUsed: 0, perTaskCap: 5 } };
+  const raw = await prisma.workQuota.findUnique({ where: { userId } });
+  if (!raw) return { ok: true, quota: { monthlyCap: 50, monthlyUsed: 0, perTaskCap: 5 } };
+  const quota = await ensureCurrentMonth(raw);
   const used = Number(quota.monthlyUsed);
   const monthlyUsed = Number.isFinite(used) ? used : 0;
   if (estimatedCost > quota.perTaskCap) {
@@ -90,6 +129,15 @@ export async function canAffordWork(userId: string, estimatedCost: number): Prom
 }
 
 // --- Usage recording with ledger separation ---
+
+/** Thrown when the usageEvent INSERT failed AFTER the quota debit committed.
+ *  Lets callers retry the ledger write without re-running the debit.
+ *  Failures of the debit itself propagate untagged. */
+export class UsageInsertError extends Error {
+  constructor(public readonly cause: unknown) {
+    super("usage event insert failed after quota debit");
+  }
+}
 
 export async function recordUsage(userId: string, data: {
   product: Product;
@@ -104,32 +152,45 @@ export async function recordUsage(userId: string, data: {
   storageMb?: number;
   cost: number;
   meta?: Record<string, unknown>;
-}) {
+}, opts?: { refundOnInsertError?: boolean }) {
   if (data.cost < 0) throw new Error("cost must be >= 0");
   if (data.tokens !== undefined && data.tokens < 0) throw new Error("tokens must be >= 0");
 
-  const event = await prisma.usageEvent.create({
-    data: {
-      userId,
-      product: data.product,
-      kind: data.kind,
-      taskId: data.taskId,
-      routineId: data.routineId,
-      tokens: data.tokens ?? 0,
-      inputTokens: data.inputTokens ?? 0,
-      outputTokens: data.outputTokens ?? 0,
-      gpuSeconds: data.gpuSeconds ?? 0,
-      buildMinutes: data.buildMinutes ?? 0,
-      storageMb: data.storageMb ?? 0,
-      cost: data.cost,
-      meta: data.meta ? JSON.stringify(data.meta) : undefined,
-    },
-  });
-
-  // Only Work increments WorkQuota (cost isolation: Teammate never touches Work ledger)
+  // Increment BEFORE the event row exists: legacy-quota migration inside
+  // incrementWorkUsed reconstructs the month from the usage ledger, so the
+  // new charge must not be visible there yet or it would be counted twice.
   if (data.product === "work") {
     // Plain read-modify-write — the pg delegate cannot handle { increment }.
     await incrementWorkUsed(userId, data.cost);
+  }
+
+  let event;
+  try {
+    event = await prisma.usageEvent.create({
+      data: {
+        userId,
+        product: data.product,
+        kind: data.kind,
+        taskId: data.taskId,
+        routineId: data.routineId,
+        tokens: data.tokens ?? 0,
+        inputTokens: data.inputTokens ?? 0,
+        outputTokens: data.outputTokens ?? 0,
+        gpuSeconds: data.gpuSeconds ?? 0,
+        buildMinutes: data.buildMinutes ?? 0,
+        storageMb: data.storageMb ?? 0,
+        cost: data.cost,
+        meta: data.meta ? JSON.stringify(data.meta) : undefined,
+      },
+    });
+  } catch (e) {
+    // The quota debit already committed. Refund it when the caller's flow is
+    // retryable (a retried POST would otherwise double-charge); keep it when
+    // the work was already delivered (coding proxy) — err toward charging.
+    if (data.product === "work" && opts?.refundOnInsertError !== false) {
+      await incrementWorkUsed(userId, -data.cost).catch(() => {});
+    }
+    throw new UsageInsertError(e);
   }
 
   return event;
@@ -174,16 +235,21 @@ export async function getUsageSummary(userId: string, opts?: { days?: number; li
   // monthlyUsed may be a corrupted non-number from the old { increment } bug —
   // treat it as 0 so remaining/cap math stays finite (the row self-heals on the
   // next recorded event via incrementWorkUsed).
-  const usedRaw = quota ? Number(quota.monthlyUsed) : 0;
-  const monthlyUsed = quota ? (Number.isFinite(usedRaw) ? usedRaw : 0) : 0;
-  const quotaInfo = quota ? {
-    monthlyCap: quota.monthlyCap,
-    perTaskCap: quota.perTaskCap,
+  const rawQuota = quota as any;
+  // Reflect the same lazy monthly reset as the gates, so the displayed
+  // numbers match what the checks enforce.
+  const effQuota = rawQuota ? await ensureCurrentMonth(rawQuota) : null;
+  const usedRaw = effQuota ? Number(effQuota.monthlyUsed) : 0;
+  const monthlyUsed = effQuota ? (Number.isFinite(usedRaw) ? usedRaw : 0) : 0;
+  const quotaInfo = effQuota ? {
+    monthlyCap: effQuota.monthlyCap,
+    perTaskCap: effQuota.perTaskCap,
     monthlyUsed,
-    remaining: Math.max(0, Number(quota.monthlyCap) - monthlyUsed),
-    alertThreshold: quota.alertThreshold,
-    isNearCap: monthlyUsed / Number(quota.monthlyCap) >= quota.alertThreshold,
-    periodStart: quota.periodStart,
+    remaining: Math.max(0, Number(effQuota.monthlyCap) - monthlyUsed),
+    alertThreshold: effQuota.alertThreshold,
+    isNearCap: monthlyUsed / Number(effQuota.monthlyCap) >= effQuota.alertThreshold,
+    periodStart: effQuota.periodStart,
+    periodKey: effQuota.periodKey,
   } : null;
 
   return {
