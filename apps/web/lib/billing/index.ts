@@ -130,6 +130,15 @@ export async function canAffordWork(userId: string, estimatedCost: number): Prom
 
 // --- Usage recording with ledger separation ---
 
+/** Thrown when the usageEvent INSERT failed AFTER the quota debit committed.
+ *  Lets callers retry the ledger write without re-running the debit.
+ *  Failures of the debit itself propagate untagged. */
+export class UsageInsertError extends Error {
+  constructor(public readonly cause: unknown) {
+    super("usage event insert failed after quota debit");
+  }
+}
+
 export async function recordUsage(userId: string, data: {
   product: Product;
   kind?: WorkKind | string;
@@ -181,7 +190,7 @@ export async function recordUsage(userId: string, data: {
     if (data.product === "work" && opts?.refundOnInsertError !== false) {
       await incrementWorkUsed(userId, -data.cost).catch(() => {});
     }
-    throw e;
+    throw new UsageInsertError(e);
   }
 
   return event;

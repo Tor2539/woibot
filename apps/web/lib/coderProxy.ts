@@ -14,7 +14,7 @@
 import { SignJWT, jwtVerify } from "jose";
 import { prisma } from "./db";
 import { authSecret } from "./session";
-import { recordUsage, WORK_RATES } from "./billing";
+import { recordUsage, UsageInsertError, WORK_RATES } from "./billing";
 
 /** Token lifetime: the in-container agent loop is capped at 12 minutes, plus margin. */
 const TOKEN_TTL_SECONDS = Math.max(600, Number(process.env.CODER_TOKEN_TTL_SECONDS || 1500));
@@ -114,11 +114,12 @@ export async function recordCoderUsage(
     // refundOnInsertError: false — the completion is already delivered, so a
     // metering insert failure must keep the debit (err toward charging).
     await recordUsage(userId, data, { refundOnInsertError: false });
-  } catch {
-    // The debit is retained either way; retry the LEDGER INSERT once (never
-    // the debit — a retried increment could double-charge) so the per-task
-    // token budget still counts these tokens. Worst case of the retry is a
-    // duplicated ledger row, which only tightens the budget.
+  } catch (e) {
+    if (!(e instanceof UsageInsertError)) return; // debit never committed — nothing to recover
+    // The debit is retained; retry the LEDGER INSERT once (never the debit —
+    // a retried increment could double-charge) so the per-task token budget
+    // still counts these tokens. Worst case of the retry is a duplicated
+    // ledger row, which only tightens the budget.
     await prisma.usageEvent.create({
       data: {
         userId,
