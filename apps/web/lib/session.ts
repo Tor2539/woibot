@@ -35,6 +35,9 @@ export async function verifySessionToken(token: string | undefined | null): Prom
   try {
     const { payload } = await jwtVerify(token, secret());
     if (!payload.sub) return null;
+    // Scoped tokens (e.g. coder-llm per-task proxy tokens) are NOT web
+    // sessions — same signing key, strictly different privilege.
+    if (payload.scope !== undefined) return null;
     return { userId: payload.sub, email: typeof payload.email === "string" ? payload.email : undefined };
   } catch {
     return null;
