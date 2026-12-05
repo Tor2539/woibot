@@ -182,7 +182,7 @@ harness/docker/                     computer image (Dockerfile, supervisord, ent
 - **ตำแหน่ง ticket: อยู่ใน query ของ websockify path** — vncPath = `/users/<uid>/vnc/vnc.html?...&path=/users/<uid>/vnc/websockify?token=<ticket>` (path ถูก encode อีกชั้นใน URL หน้า) เพราะ noVNC (1.3.0 ใน image, Debian bookworm) ต่อ WebSocket URL ด้วย `url += '/' + path` แบบดิบ และ **ไม่** forward query params อื่นของ vnc.html — ใส่ token นอก path จะไม่ไปถึง upgrade request เลย
 - `VNC_TOKEN_SECRET` = secret ใหม่ใน Secret Manager (≥32 chars) แชร์เฉพาะ web ↔ manager — **ห้ามใช้ AUTH_SECRET หรือ MANAGER_TOKEN แทน** (ถ้า manager VM โดนยึด ผู้โจมตีได้แค่ mint VNC ticket ไม่ใช่ session cookie / master credential)
 - TTL default 6 ชม. ปรับได้ด้วย `VNC_TOKEN_TTL_SECONDS` (min 300) — หน้า Computer/Teammate ได้ token ใหม่ทุกครั้งที่โหลดหรือกด ensure/resume
-- production ที่ขาด `VNC_TOKEN_SECRET` → fail-closed: computer status รายงาน error ชัดเจน ไม่เงียบและไม่ fake success
+- production ที่ขาด `VNC_TOKEN_SECRET` → fail-closed: ไม่ mint/ไม่ส่ง vncPath เลย (desktop pane ว่าง) + log error ฝั่ง server — แต่ container/งาน Work ยังรันต่อ เพราะ exec/file ใช้ MANAGER_TOKEN server-side ไม่เกี่ยวกับ VNC ticket
 - `MANAGER_TOKEN` ยังจำเป็น แต่อยู่ฝั่ง server เท่านั้น (header `x-woibot-token` ใน `lib/computer.ts`) ห้ามปรากฏใน response ใด ๆ ที่ไปถึง browser
 
 **ฝั่ง manager/proxy (ต้องทำบน VM woibot-computer-01 — manager service ไม่อยู่ใน repo นี้):**

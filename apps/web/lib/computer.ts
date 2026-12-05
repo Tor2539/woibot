@@ -38,8 +38,18 @@ export function mintVncToken(userId: string, nowSec = Math.floor(Date.now() / 10
   return `${payload}.${sig}`;
 }
 
-function vncPathFor(userId: string): string {
-  const wsPath = `/users/${userId}/vnc/websockify?token=${encodeURIComponent(mintVncToken(userId))}`;
+/* Ticket mint failure (misconfigured deployment) must never block the
+   container itself: exec/file/pause use MANAGER_TOKEN server-side, not VNC
+   tickets. The desktop pane degrades to absent while work tasks keep running. */
+function vncPathFor(userId: string): string | undefined {
+  let ticket: string;
+  try {
+    ticket = mintVncToken(userId);
+  } catch (e) {
+    console.error("vnc ticket mint failed:", e instanceof Error ? e.message : e);
+    return undefined;
+  }
+  const wsPath = `/users/${userId}/vnc/websockify?token=${encodeURIComponent(ticket)}`;
   return `/users/${encodeURIComponent(userId)}/vnc/vnc.html?autoconnect=1&resize=scale&show_dot=1&path=${encodeURIComponent(wsPath)}`;
 }
 
@@ -111,19 +121,13 @@ export async function ensureComputer(userId: string): Promise<ComputerStatus> {
   if (!out?.ok) {
     return { configured: true, status: "error", detail: out?.error || "ensure_failed" };
   }
-  let vncPath: string;
-  try {
-    vncPath = vncPathFor(userId);
-  } catch (e) {
-    return { configured: true, status: "error", detail: e instanceof Error ? e.message : "vnc_token_unavailable" };
-  }
   return {
     configured: true,
     status: "running",
     name: out.name,
     port: out.port,
     cdpPort: out.cdpPort,
-    vncPath,
+    vncPath: vncPathFor(userId),
   };
 }
 
@@ -133,19 +137,13 @@ export async function computerStatus(userId: string): Promise<ComputerStatus> {
   }
   const out = await call(`/users/${encodeURIComponent(userId)}/status`);
   if (!out?.ok) return { configured: true, status: "error", detail: out?.error };
-  let vncPath: string;
-  try {
-    vncPath = vncPathFor(userId);
-  } catch (e) {
-    return { configured: true, status: "error", detail: e instanceof Error ? e.message : "vnc_token_unavailable" };
-  }
   return {
     configured: true,
     status: out.status === "running" ? "running" : out.status === "absent" ? "absent" : "paused",
     name: out.name,
     port: out.port,
     cdpPort: (out.port || 0) + 1000,
-    vncPath,
+    vncPath: vncPathFor(userId),
   };
 }
 
