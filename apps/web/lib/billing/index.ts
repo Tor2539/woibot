@@ -147,6 +147,14 @@ export async function recordUsage(userId: string, data: {
   if (data.cost < 0) throw new Error("cost must be >= 0");
   if (data.tokens !== undefined && data.tokens < 0) throw new Error("tokens must be >= 0");
 
+  // Increment BEFORE the event row exists: legacy-quota migration inside
+  // incrementWorkUsed reconstructs the month from the usage ledger, so the
+  // new charge must not be visible there yet or it would be counted twice.
+  if (data.product === "work") {
+    // Plain read-modify-write — the pg delegate cannot handle { increment }.
+    await incrementWorkUsed(userId, data.cost);
+  }
+
   const event = await prisma.usageEvent.create({
     data: {
       userId,
@@ -164,12 +172,6 @@ export async function recordUsage(userId: string, data: {
       meta: data.meta ? JSON.stringify(data.meta) : undefined,
     },
   });
-
-  // Only Work increments WorkQuota (cost isolation: Teammate never touches Work ledger)
-  if (data.product === "work") {
-    // Plain read-modify-write — the pg delegate cannot handle { increment }.
-    await incrementWorkUsed(userId, data.cost);
-  }
 
   return event;
 }

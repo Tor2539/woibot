@@ -102,7 +102,16 @@ export async function POST(req: NextRequest) {
     if (!body.product) return errorResponse("product is required (teammate|work)", 400);
     if (body.cost === undefined || body.cost < 0) return errorResponse("cost (USD) is required and must be >=0", 400);
 
-    // Enforce cost isolation: Work cost goes to Work ledger only
+    // Enforce cost isolation: Work cost goes to Work ledger only.
+    // Increment BEFORE inserting the event row: legacy-quota migration inside
+    // incrementWorkUsed reconstructs the month from the usage ledger, so the
+    // new charge must not be visible there yet or it would be counted twice.
+    if (body.product === "work") {
+      // Plain read-modify-write: the pg delegate cannot handle { increment }
+      // operators (it jsonb-merges them literally and corrupts the row).
+      await incrementWorkUsed(userId, body.cost);
+    }
+
     const event = await prisma.usageEvent.create({
       data: {
         userId,
@@ -116,12 +125,6 @@ export async function POST(req: NextRequest) {
         meta: body.meta ? JSON.stringify(body.meta) : undefined,
       },
     });
-
-    if (body.product === "work") {
-      // Plain read-modify-write: the pg delegate cannot handle { increment }
-      // operators (it jsonb-merges them literally and corrupts the row).
-      await incrementWorkUsed(userId, body.cost);
-    }
 
     return successResponse(event, 201);
   } catch (e: unknown) {
