@@ -55,6 +55,25 @@ export function estimateTask(kind: WorkKind, opts?: { pages?: number; seconds?: 
 
 // --- Quota checks (cost isolation) ---
 
+/** Calendar month the Work quota counts against, UTC (e.g. "2026-12").
+ *  Semantics: quota resets on the 1st of each calendar month. Billing/
+ *  subscriptions are deferred, so there is no subscription period to align
+ *  to yet — revisit alignment when real billing lands. */
+export function currentMonthKey(now = new Date()): string {
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/** Lazy monthly reset: first use in a new calendar month zeroes monthlyUsed
+ *  and stamps the active period key on the row. */
+async function ensureCurrentMonth(quota: any): Promise<any> {
+  const key = currentMonthKey();
+  if (quota?.periodKey === key) return quota;
+  return prisma.workQuota.update({
+    where: { id: quota.id },
+    data: { monthlyUsed: 0, periodKey: key },
+  });
+}
+
 /**
  * Increment monthlyUsed safely. The Postgres delegate does not implement
  * Prisma-style `{ increment }` operators (it jsonb-merges them literally,
@@ -63,8 +82,9 @@ export function estimateTask(kind: WorkKind, opts?: { pages?: number; seconds?: 
  * non-numeric value back to 0 so the row self-heals on the next event.
  */
 export async function incrementWorkUsed(userId: string, cost: number): Promise<{ monthlyUsed: number; monthlyCap: number } | null> {
-  const quota = await prisma.workQuota.findUnique({ where: { userId } });
-  if (!quota) return null;
+  const raw = await prisma.workQuota.findUnique({ where: { userId } });
+  if (!raw) return null;
+  const quota = await ensureCurrentMonth(raw);
   const current = Number(quota.monthlyUsed);
   const safeCurrent = Number.isFinite(current) ? current : 0;
   const nextUsed = Math.round((safeCurrent + cost) * 100) / 100;
@@ -76,8 +96,9 @@ export async function incrementWorkUsed(userId: string, cost: number): Promise<{
 }
 
 export async function canAffordWork(userId: string, estimatedCost: number): Promise<{ ok: boolean; reason?: string; quota?: { monthlyCap: number; monthlyUsed: number; perTaskCap: number } }> {
-  const quota = await prisma.workQuota.findUnique({ where: { userId } });
-  if (!quota) return { ok: true, quota: { monthlyCap: 50, monthlyUsed: 0, perTaskCap: 5 } };
+  const raw = await prisma.workQuota.findUnique({ where: { userId } });
+  if (!raw) return { ok: true, quota: { monthlyCap: 50, monthlyUsed: 0, perTaskCap: 5 } };
+  const quota = await ensureCurrentMonth(raw);
   const used = Number(quota.monthlyUsed);
   const monthlyUsed = Number.isFinite(used) ? used : 0;
   if (estimatedCost > quota.perTaskCap) {
@@ -174,16 +195,21 @@ export async function getUsageSummary(userId: string, opts?: { days?: number; li
   // monthlyUsed may be a corrupted non-number from the old { increment } bug —
   // treat it as 0 so remaining/cap math stays finite (the row self-heals on the
   // next recorded event via incrementWorkUsed).
-  const usedRaw = quota ? Number(quota.monthlyUsed) : 0;
-  const monthlyUsed = quota ? (Number.isFinite(usedRaw) ? usedRaw : 0) : 0;
-  const quotaInfo = quota ? {
-    monthlyCap: quota.monthlyCap,
-    perTaskCap: quota.perTaskCap,
+  const rawQuota = quota as any;
+  // Reflect the same lazy monthly reset as the gates, so the displayed
+  // numbers match what the checks enforce.
+  const effQuota = rawQuota ? await ensureCurrentMonth(rawQuota) : null;
+  const usedRaw = effQuota ? Number(effQuota.monthlyUsed) : 0;
+  const monthlyUsed = effQuota ? (Number.isFinite(usedRaw) ? usedRaw : 0) : 0;
+  const quotaInfo = effQuota ? {
+    monthlyCap: effQuota.monthlyCap,
+    perTaskCap: effQuota.perTaskCap,
     monthlyUsed,
-    remaining: Math.max(0, Number(quota.monthlyCap) - monthlyUsed),
-    alertThreshold: quota.alertThreshold,
-    isNearCap: monthlyUsed / Number(quota.monthlyCap) >= quota.alertThreshold,
-    periodStart: quota.periodStart,
+    remaining: Math.max(0, Number(effQuota.monthlyCap) - monthlyUsed),
+    alertThreshold: effQuota.alertThreshold,
+    isNearCap: monthlyUsed / Number(effQuota.monthlyCap) >= effQuota.alertThreshold,
+    periodStart: effQuota.periodStart,
+    periodKey: effQuota.periodKey,
   } : null;
 
   return {
