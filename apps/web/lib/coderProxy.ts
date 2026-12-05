@@ -58,17 +58,38 @@ export function costForTokens(tokens: number): number {
   return Math.round((tokens / 1000) * WORK_RATES.coding.rate * 100) / 100;
 }
 
-/** Tokens already consumed by proxied calls for this task. */
-export async function coderTokensUsed(taskId: string): Promise<number> {
+/** Tokens already consumed by proxied calls for this task.
+ *  Only rows this proxy wrote count: the generic /api/usage endpoint accepts
+ *  arbitrary taskIds, so foreign or self-written rows must never influence
+ *  the budget. The userId cross-check makes forged rows inert because an
+ *  attacker can only write rows carrying their OWN userId. */
+export async function coderTokensUsed(taskId: string, userId: string): Promise<number> {
   const events = await prisma.usageEvent.findMany({
-    where: { taskId, kind: "coding", product: "work" },
+    where: { taskId, userId, kind: "coding", product: "work" },
   });
   let sum = 0;
   for (const e of events as any[]) {
+    let meta: any = e?.meta;
+    if (typeof meta === "string") {
+      try {
+        meta = JSON.parse(meta);
+      } catch {
+        continue;
+      }
+    }
+    if (meta?.source !== "coder-llm-proxy") continue;
     const n = Number(e?.tokens);
     if (Number.isFinite(n) && n > 0) sum += n;
   }
   return sum;
+}
+
+/** Per-task budget in tokens: the platform ceiling, tightened by the user's
+ *  per-task dollar cap converted at the metered coding rate. */
+export function effectiveTaskTokenCap(perTaskCapUsd?: number): number {
+  if (!perTaskCapUsd || !Number.isFinite(perTaskCapUsd) || perTaskCapUsd <= 0) return CODER_TASK_TOKEN_CAP;
+  const fromDollars = Math.floor((perTaskCapUsd / WORK_RATES.coding.rate) * 1000);
+  return Math.max(1, Math.min(CODER_TASK_TOKEN_CAP, fromDollars));
 }
 
 /** Meter one proxied call into the Work ledger (also increments the user's monthly quota use). */
