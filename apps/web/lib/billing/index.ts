@@ -64,14 +64,32 @@ export function currentMonthKey(now = new Date()): string {
 }
 
 /** Lazy monthly reset: first use in a new calendar month zeroes monthlyUsed
- *  and stamps the active period key on the row. */
+ *  and stamps the active period key on the row. The reset write is guarded by
+ *  the OLD period key, so a concurrent metering write already posted for the
+ *  new month is never overwritten. Rows with no period key (pre-reset legacy
+ *  rows) are migrated by reconstructing THIS month's spending from the usage
+ *  ledger rather than being zeroed, so current-month usage is never erased. */
 async function ensureCurrentMonth(quota: any): Promise<any> {
   const key = currentMonthKey();
   if (quota?.periodKey === key) return quota;
-  return prisma.workQuota.update({
-    where: { id: quota.id },
-    data: { monthlyUsed: 0, periodKey: key },
-  });
+  if (typeof quota?.periodKey === "string" && quota.periodKey.length > 0) {
+    await prisma.workQuota.updateMany({
+      where: { id: quota.id, periodKey: quota.periodKey },
+      data: { monthlyUsed: 0, periodKey: key },
+    });
+  } else {
+    const now = new Date();
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const events = await prisma.usageEvent.findMany({
+      where: { userId: quota.userId, product: "work", createdAt: { gte: monthStart } },
+    });
+    const used = Math.round(events.reduce((s: number, e: any) => s + (Number(e.cost) || 0), 0) * 100) / 100;
+    await prisma.workQuota.update({
+      where: { id: quota.id },
+      data: { monthlyUsed: used, periodKey: key },
+    });
+  }
+  return prisma.workQuota.findUnique({ where: { id: quota.id } });
 }
 
 /**
