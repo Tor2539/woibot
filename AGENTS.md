@@ -3,7 +3,7 @@
 You are continuing **woibot** — a production AI teammate + work-execution platform.
 
 Start here: **`docs/HANDOFF.md`** (architecture, verified state, backlog, deployment commands, pitfalls).
-Secrets are provided as environment variables (TOGETHER_API_KEY, PARALLEL_API_KEY, MANAGER_TOKEN, PGPASSWORD, AUTH_SECRET, CRON_SECRET). Do not hardcode or commit them.
+Secrets are provided as environment variables (TOGETHER_API_KEY, PARALLEL_API_KEY, MANAGER_TOKEN, VNC_TOKEN_SECRET, PGPASSWORD, AUTH_SECRET, CRON_SECRET). Do not hardcode or commit them.
 
 ## Hard rules
 1. Models: Together AI only — general `deepseek-ai/DeepSeek-V4.1-Flash-1017`, code `zai-org/GLM-5.3-Flash`. Never OpenAI/Anthropic.
@@ -21,7 +21,7 @@ QC gates live: documents (docx+pdf, >=7 pages), xlsx, csv, image-read, image-cre
 3. Move TLS to the GCP managed certificate on the load balancer when it becomes ACTIVE.
 4. Billing/payments (deferred by the owner).
 5. Investigate manager exec latency spikes (15-17s occasionally) on VM woibot-computer-01.
-6. Consider per-user tokens for the computer manager (MANAGER_TOKEN is shared).
+6. ~~Per-user tokens for the computer manager~~ — web side done (2026-12-05): vncPath mints a per-user HMAC ticket (`VNC_TOKEN_SECRET`, 6h TTL) instead of exposing MANAGER_TOKEN. Remaining: implement verification in the manager/proxy per docs/HANDOFF.md §11 and rotate MANAGER_TOKEN.
 
 ## Commands
 ```

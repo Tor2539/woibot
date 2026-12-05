@@ -32,7 +32,7 @@
 3. ย้าย TLS ไป GCP managed certificate บน load balancer เมื่อ ACTIVE (VM Caddy เป็น SPOF อยู่)
 4. Billing/payments (owner เลื่อนไว้ก่อน)
 5. Manager exec latency spikes (15-17s เป็นครั้งคราว) บน VM woibot-computer-01
-6. Per-user tokens สำหรับ computer manager (MANAGER_TOKEN ตอนนี้ shared)
+6. ~~Per-user tokens สำหรับ computer manager~~ — ฝั่ง web เสร็จแล้ว (2026-12-05): vncPath mint per-user HMAC token (`VNC_TOKEN_SECRET`, TTL 6 ชม.) ไม่ส่ง MANAGER_TOKEN ถึง browser อีก — เหลือฝั่ง manager/proxy บน VM: implement verify ตาม HANDOFF.md §11 + rotate MANAGER_TOKEN
 
 ## งานปัจจุบันที่ได้รับมอบหมาย (2026-10-31)
 
@@ -41,5 +41,5 @@
 ## เอกสารอ้างอิง
 
 - `docs/architecture.md` · `docs/capability-matrix.md` · `docs/woibot-prd.md` · `docs/benchmarks/`
-- Secrets: env vars เท่านั้น (TOGETHER_API_KEY, PARALLEL_API_KEY, MANAGER_TOKEN, PGPASSWORD, AUTH_SECRET, CRON_SECRET)
+- Secrets: env vars เท่านั้น (TOGETHER_API_KEY, PARALLEL_API_KEY, MANAGER_TOKEN, VNC_TOKEN_SECRET, PGPASSWORD, AUTH_SECRET, CRON_SECRET)
 - Test account (QC): takin@woibot.com — รายละเอียดใน HANDOFF.md §10
