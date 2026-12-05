@@ -8,7 +8,7 @@ import {
   recordCoderUsage,
   estimateTokens,
   costForTokens,
-  CODER_TASK_TOKEN_CAP,
+  effectiveTaskTokenCap,
   CODER_MAX_COMPLETION_TOKENS,
 } from "@/lib/coderProxy";
 
@@ -87,15 +87,22 @@ export async function POST(req: NextRequest) {
   const maxTokens = Math.min(requestedMax > 0 ? requestedMax : CODER_MAX_COMPLETION_TOKENS, CODER_MAX_COMPLETION_TOKENS);
   const stream = Boolean(body.stream);
 
-  // 4) Quota enforcement: per-task token budget + the user's monthly Work quota.
-  const taskUsed = await coderTokensUsed(creds.taskId).catch(() => 0);
-  if (taskUsed >= CODER_TASK_TOKEN_CAP) {
+  // 4) Quota enforcement: cumulative per-task budget (platform ceiling
+  //    tightened by the user's per-task dollar cap) + the user's monthly Work
+  //    quota. The pessimistic worst case of THIS call (estimated prompt +
+  //    clamped completion) must fit in the remaining task budget, so no single
+  //    call can overrun the allowance.
+  const quotaRow = await prisma.workQuota.findUnique({ where: { userId: creds.userId } }).catch(() => null);
+  const taskCap = effectiveTaskTokenCap(Number((quotaRow as any)?.perTaskCap) || undefined);
+  const taskUsed = await coderTokensUsed(creds.taskId, creds.userId).catch(() => 0);
+  const worstCaseTokens = estPromptTokens + maxTokens;
+  if (taskUsed + worstCaseTokens > taskCap) {
     return NextResponse.json(
-      errorBody(`Task token budget exhausted (${CODER_TASK_TOKEN_CAP} tokens)`, "insufficient_quota"),
+      errorBody(`Task token budget exhausted (cap ${taskCap} tokens, used ${taskUsed})`, "insufficient_quota"),
       { status: 429 },
     );
   }
-  const worstCaseCost = costForTokens(estPromptTokens + maxTokens);
+  const worstCaseCost = costForTokens(worstCaseTokens);
   const afford = await canAffordWork(creds.userId, worstCaseCost).catch((): { ok: boolean; reason?: string } => ({ ok: true }));
   if (!afford.ok) {
     return NextResponse.json(errorBody(`Monthly work quota exceeded: ${afford.reason || "cap reached"}`, "insufficient_quota"), { status: 429 });
@@ -150,50 +157,79 @@ export async function POST(req: NextRequest) {
 
   // 5b) Streaming: pass the SSE stream through untouched while counting the
   //     completion text (and catching a usage chunk when the provider sends
-  //     one). Usage is metered when the stream closes.
+  //     one). Usage is metered exactly once — on normal close, on client
+  //     disconnect, and on upstream error — so interrupted streams cannot
+  //     escape quota accounting. The stream is pumped manually because a
+  //     TransformStream flush never runs when the client cancels.
   if (!upstream.body) {
     return NextResponse.json(errorBody("Upstream returned no body", "server_error"), { status: 502 });
   }
+  const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = "";
   let completionChars = 0;
   let streamUsage: any = null;
-  const meter = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      controller.enqueue(chunk);
-      sseBuffer += decoder.decode(chunk, { stream: true });
-      let idx: number;
-      while ((idx = sseBuffer.indexOf("\n")) >= 0) {
-        const line = sseBuffer.slice(0, idx).trim();
-        sseBuffer = sseBuffer.slice(idx + 1);
-        if (!line.startsWith("data:") || line === "data: [DONE]") continue;
-        try {
-          const j = JSON.parse(line.slice(5).trim());
-          if (j?.usage) streamUsage = j.usage;
-          for (const c of j?.choices || []) {
-            const d = c?.delta;
-            if (typeof d?.content === "string") completionChars += d.content.length;
-            if (typeof d?.reasoning_content === "string") completionChars += d.reasoning_content.length;
-            if (Array.isArray(d?.tool_calls)) completionChars += JSON.stringify(d.tool_calls).length;
-          }
-        } catch {
-          /* metering must never corrupt the stream */
+  let metered = false;
+
+  const scanLine = (line: string) => {
+    line = line.trim();
+    if (!line.startsWith("data:") || line === "data: [DONE]") return;
+    try {
+      const j = JSON.parse(line.slice(5).trim());
+      if (j?.usage) streamUsage = j.usage;
+      for (const c of j?.choices || []) {
+        const d = c?.delta;
+        if (typeof d?.content === "string") completionChars += d.content.length;
+        if (typeof d?.reasoning_content === "string") completionChars += d.reasoning_content.length;
+        if (Array.isArray(d?.tool_calls)) completionChars += JSON.stringify(d.tool_calls).length;
+      }
+    } catch {
+      /* metering must never corrupt the stream */
+    }
+  };
+  const meterOnce = () => {
+    if (metered) return;
+    metered = true;
+    const promptTokens = Number(streamUsage?.prompt_tokens) || estPromptTokens;
+    const completionTokens = Number(streamUsage?.completion_tokens) || estimateTokens(completionChars);
+    recordCoderUsage(creds.userId, creds.taskId, {
+      promptTokens,
+      completionTokens,
+      model: MODELS.code,
+      estimated: !streamUsage,
+    }).catch(() => undefined);
+  };
+
+  const out = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          sseBuffer += decoder.decode();
+          if (sseBuffer.trim()) scanLine(sseBuffer);
+          controller.close();
+          meterOnce();
+          return;
         }
+        sseBuffer += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = sseBuffer.indexOf("\n")) >= 0) {
+          scanLine(sseBuffer.slice(0, idx));
+          sseBuffer = sseBuffer.slice(idx + 1);
+        }
+        controller.enqueue(value);
+      } catch (e) {
+        meterOnce();
+        controller.error(e);
       }
     },
-    flush() {
-      const promptTokens = Number(streamUsage?.prompt_tokens) || estPromptTokens;
-      const completionTokens = Number(streamUsage?.completion_tokens) || estimateTokens(completionChars);
-      recordCoderUsage(creds.userId, creds.taskId, {
-        promptTokens,
-        completionTokens,
-        model: MODELS.code,
-        estimated: !streamUsage,
-      }).catch(() => undefined);
+    async cancel() {
+      meterOnce();
+      await reader.cancel().catch(() => undefined);
     },
   });
 
-  return new NextResponse(upstream.body.pipeThrough(meter) as any, {
+  return new NextResponse(out as any, {
     status: 200,
     headers: {
       "content-type": upstream.headers.get("content-type") || "text/event-stream",
