@@ -113,9 +113,27 @@ export async function recordCoderUsage(
   try {
     // refundOnInsertError: false — the completion is already delivered, so a
     // metering insert failure must keep the debit (err toward charging).
-    // No retry: a retry after a suppressed refund failure could double-debit.
     await recordUsage(userId, data, { refundOnInsertError: false });
   } catch {
-    // metering is best-effort; delivery must not break
+    // The debit is retained either way; retry the LEDGER INSERT once (never
+    // the debit — a retried increment could double-charge) so the per-task
+    // token budget still counts these tokens. Worst case of the retry is a
+    // duplicated ledger row, which only tightens the budget.
+    await prisma.usageEvent.create({
+      data: {
+        userId,
+        product: data.product,
+        kind: data.kind,
+        taskId,
+        tokens: data.tokens,
+        inputTokens: data.inputTokens,
+        outputTokens: data.outputTokens,
+        gpuSeconds: 0,
+        buildMinutes: 0,
+        storageMb: 0,
+        cost: data.cost,
+        meta: JSON.stringify(data.meta),
+      },
+    }).catch(() => {});
   }
 }
