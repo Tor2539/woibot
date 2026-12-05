@@ -155,23 +155,31 @@ export async function recordUsage(userId: string, data: {
     await incrementWorkUsed(userId, data.cost);
   }
 
-  const event = await prisma.usageEvent.create({
-    data: {
-      userId,
-      product: data.product,
-      kind: data.kind,
-      taskId: data.taskId,
-      routineId: data.routineId,
-      tokens: data.tokens ?? 0,
-      inputTokens: data.inputTokens ?? 0,
-      outputTokens: data.outputTokens ?? 0,
-      gpuSeconds: data.gpuSeconds ?? 0,
-      buildMinutes: data.buildMinutes ?? 0,
-      storageMb: data.storageMb ?? 0,
-      cost: data.cost,
-      meta: data.meta ? JSON.stringify(data.meta) : undefined,
-    },
-  });
+  let event;
+  try {
+    event = await prisma.usageEvent.create({
+      data: {
+        userId,
+        product: data.product,
+        kind: data.kind,
+        taskId: data.taskId,
+        routineId: data.routineId,
+        tokens: data.tokens ?? 0,
+        inputTokens: data.inputTokens ?? 0,
+        outputTokens: data.outputTokens ?? 0,
+        gpuSeconds: data.gpuSeconds ?? 0,
+        buildMinutes: data.buildMinutes ?? 0,
+        storageMb: data.storageMb ?? 0,
+        cost: data.cost,
+        meta: data.meta ? JSON.stringify(data.meta) : undefined,
+      },
+    });
+  } catch (e) {
+    // The quota debit already committed — roll it back so a retry of this
+    // failed request is not charged twice.
+    if (data.product === "work") await incrementWorkUsed(userId, -data.cost).catch(() => {});
+    throw e;
+  }
 
   return event;
 }
