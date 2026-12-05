@@ -8,6 +8,7 @@
  */
 import { runScript, writeWorkspaceFile, execInContainer, WORK_DIR } from "./container";
 import { callWoibotLLM, MODELS } from "../llm";
+import { mintCoderToken, coderProxyBaseUrl } from "../coderProxy";
 import { produceDocxAndPdf, produceSpreadsheet, produceCsv } from "./producers/documents";
 import { produceImageBrief, produceVideoClip } from "./producers/media";
 import { describeImage } from "./producers/vision";
@@ -341,15 +342,17 @@ Deliverable: the files in ${WORK_DIR}/coder/${slug}.`;
 }
 
 async function writeCoderConfig(userId: string): Promise<void> {
-  // Provider config for the in-container coding agent (Together-compatible,
-  // OpenAI-style endpoint). Key comes from the task env at launch time.
+  // Provider config for the in-container coding agent. The agent talks ONLY
+  // to this server's LLM proxy — never to Together directly — so the real
+  // provider key never enters the user's container. WOIBOT_API_KEY is the
+  // short-lived per-task token minted at launch time.
   const config = {
     $schema: "https://opencode.ai/config.json",
     provider: {
       woibot: {
         npm: "@ai-sdk/openai-compatible",
         name: "Woibot Coder Engine",
-        options: { baseURL: "https://api.together.xyz/v1", apiKey: "{env:WOIBOT_API_KEY}" },
+        options: { baseURL: `${coderProxyBaseUrl()}/api/llm-proxy`, apiKey: "{env:WOIBOT_API_KEY}" },
         models: {
           [CODE_MODEL]: { name: "Woibot Coder" },
         },
@@ -373,13 +376,14 @@ async function probeCoderCli(userId: string): Promise<boolean> {
   return probe.exitCode === 0 && /[\d]/.test(probe.stdout);
 }
 
-/** Launch the agent CLI in the background; return its pid (0 = launch failed). */
-async function launchCoderAgent(userId: string, slug: string, apiKey: string): Promise<number> {
+/** Launch the agent CLI in the background; return its pid (0 = launch failed).
+ *  The only credential the container receives is the short-lived per-task
+ *  proxy token — the real provider key stays on the server. */
+async function launchCoderAgent(userId: string, slug: string, coderToken: string): Promise<number> {
   const dir = `${WORK_DIR}/coder/${slug}`;
   const script = `
 export HOME=/home/woibot
-export WOIBOT_API_KEY=${shellQuote(apiKey)}
-export TOGETHER_API_KEY=${shellQuote(apiKey)}
+export WOIBOT_API_KEY=${shellQuote(coderToken)}
 cd ${shellQuote(dir)}
 nohup opencode run --model woibot/${CODE_MODEL} "$(cat AGENT_BRIEF.md)" > .agent.log 2>&1 &
 echo "PID=$!"
@@ -397,8 +401,6 @@ async function coderAgentRunning(userId: string, pid: number): Promise<boolean> 
 
 async function produceCoding(ctx: AgentContext, slug: string): Promise<AgentResult> {
   const dir = `${WORK_DIR}/coder/${slug}`;
-  const apiKey = process.env.TOGETHER_API_KEY || "";
-  if (!apiKey) throw new Error("TOGETHER_API_KEY is not configured");
 
   await ctx.onProgress?.(15, "scaffold", "เตรียมพื้นที่ทำงานให้ทีมโค้ด AI");
   must(await execInContainer(ctx.userId, `mkdir -p ${shellQuote(dir)}`), "scaffold");
@@ -432,7 +434,10 @@ async function produceCoding(ctx: AgentContext, slug: string): Promise<AgentResu
     await ctx.onProgress?.(40, "build", "ทีมโค้ด AI กำลังสร้างโปรเจกต์แบบอัตโนมัติ");
     await writeCoderConfig(ctx.userId).catch(() => undefined);
 
-    const pid = await launchCoderAgent(ctx.userId, slug, apiKey);
+    // Mint the only credential the container ever sees: a short-lived token
+    // scoped to this task, accepted solely by the server-side LLM proxy.
+    const coderToken = await mintCoderToken(ctx.userId, ctx.taskId);
+    const pid = await launchCoderAgent(ctx.userId, slug, coderToken);
     if (!pid) throw new Error("เริ่ม coding agent ไม่สำเร็จ (launch failed)");
 
     // Poll up to 12 minutes; report progress from the agent log.

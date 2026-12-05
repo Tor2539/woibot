@@ -4,7 +4,8 @@ import { cookies } from "next/headers";
 export const SESSION_COOKIE = "wb_session";
 const MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
 
-function secret(): Uint8Array {
+/** HMAC key derived from AUTH_SECRET — shared by session and per-task coder tokens. */
+export function authSecret(): Uint8Array {
   const value = process.env.AUTH_SECRET;
   if (!value || value.length < 32) {
     // Fail closed in production; allow a deterministic dev secret locally only.
@@ -14,6 +15,10 @@ function secret(): Uint8Array {
     return new TextEncoder().encode("woibot-dev-secret-do-not-use-in-production-0001");
   }
   return new TextEncoder().encode(value);
+}
+
+function secret(): Uint8Array {
+  return authSecret();
 }
 
 export async function createSessionToken(userId: string, email: string): Promise<string> {
